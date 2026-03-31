@@ -1,0 +1,14 @@
+# Claude Code
+.claude/
+
+# Swift build cache
+ClaudeMonitor/.build/
+
+# Build artifacts
+build/
+
+# macOS
+.DS_Store
+
+# Environment
+.env*

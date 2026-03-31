@@ -1,0 +1,38 @@
+# Homebrew Cask Formula for Claude Monitor
+# このファイルを homebrew-claude-monitor リポジトリの Casks/ に配置する
+#
+# リポジトリ構成:
+#   homebrew-claude-monitor/
+#   └── Casks/
+#       └── claude-monitor.rb
+#
+# ユーザーのインストール手順:
+#   brew tap <user>/claude-monitor
+#   brew install --cask claude-monitor
+
+cask "claude-monitor" do
+  version "1.0.0"
+  sha256 "__SHA256__"
+
+  url "https://github.com/__USER__/claude-monitor/releases/download/v#{version}/ClaudeMonitor.zip"
+  name "Claude Monitor"
+  desc "Claude Code session monitor for macOS menu bar"
+  homepage "https://github.com/__USER__/claude-monitor"
+
+  depends_on macos: ">= :ventura"
+
+  app "ClaudeMonitor.app"
+
+  postflight do
+    # Quarantine 属性を除去（コード署名なしのため）
+    system_command "/usr/bin/xattr",
+                   args: ["-dr", "com.apple.quarantine", "#{appdir}/ClaudeMonitor.app"]
+  end
+
+  zap trash: [
+    "~/Library/Preferences/com.claude-monitor.app.plist",
+    "~/Library/LaunchAgents/com.claude-monitor.app.plist",
+  ]
+
+  uninstall quit: "com.claude-monitor.app"
+end

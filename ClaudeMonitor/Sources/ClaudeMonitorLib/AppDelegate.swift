@@ -10,18 +10,21 @@ public class AppDelegate: NSObject, NSApplicationDelegate {
     public func applicationDidFinishLaunching(_ notification: Notification) {
         print("Claude Monitor started")
 
-        // 1. スクリプトパスを解決
+        // 1. スクリプトパスを解決（openInTerminal 用）
         let scriptsDir = Self.resolveScriptsDirectory()
 
-        // 2. サービス層を初期化（Stop hook 不要 — transcript 直接参照で WAIT/DONE 判定）
-        let shellRunner = ShellRunner(scriptsDirectory: scriptsDir)
+        // 2. サービス層を初期化（NativeCollector で core.sh を置き換え）
+        let collector = NativeCollector()
         let menuBuilder = MenuBuilder()
+        let soundNotifier = SoundNotifier()
 
         // 3. UI コントローラーを初期化・開始
         menuBarController = MenuBarController(
-            shellRunner: shellRunner,
-            menuBuilder: menuBuilder
+            collector: collector,
+            menuBuilder: menuBuilder,
+            soundNotifier: soundNotifier
         )
+        menuBarController.scriptsDirectory = scriptsDir
         menuBuilder.delegate = menuBarController
         menuBarController.start()
     }

@@ -7,6 +7,7 @@ protocol MenuBuilderDelegate: AnyObject {
     func menuBuilderDidRequestRefresh()
     func menuBuilderDidRequestOpenTerminal()
     func menuBuilderDidRequestQuit()
+    func menuBuilderDidToggleSound()
 }
 
 // MARK: - MenuBuilder
@@ -26,21 +27,9 @@ class MenuBuilder: NSObject {
     /// data が nil の場合は「読み込み中」表示
     func buildMenu(
         data: MonitorData?,
-        jqAvailable: Bool
+        soundEnabled: Bool = true
     ) -> NSMenu {
         let menu = NSMenu()
-
-        // jq 未インストール警告
-        if !jqAvailable {
-            let item = NSMenuItem(title: "jq required", action: nil, keyEquivalent: "")
-            item.attributedTitle = styledString(
-                "⚠️  jq required — brew install jq",
-                font: monoFont,
-                color: .systemRed
-            )
-            menu.addItem(item)
-            menu.addItem(.separator())
-        }
 
         // データ未取得時
         guard let data = data else {
@@ -49,7 +38,7 @@ class MenuBuilder: NSObject {
             menu.addItem(item)
             menu.addItem(.separator())
             addActionsSection(to: menu)
-            addSettingsSection(to: menu)
+            addSettingsSection(to: menu, soundEnabled: soundEnabled)
             addFooterSection(to: menu)
             return menu
         }
@@ -61,7 +50,7 @@ class MenuBuilder: NSObject {
             menu.addItem(item)
             menu.addItem(.separator())
             addActionsSection(to: menu)
-            addSettingsSection(to: menu)
+            addSettingsSection(to: menu, soundEnabled: soundEnabled)
             addFooterSection(to: menu)
             return menu
         }
@@ -78,7 +67,7 @@ class MenuBuilder: NSObject {
         addActionsSection(to: menu)
 
         // Settings セクション
-        addSettingsSection(to: menu)
+        addSettingsSection(to: menu, soundEnabled: soundEnabled)
 
         // Footer
         addFooterSection(to: menu)
@@ -172,10 +161,21 @@ class MenuBuilder: NSObject {
 
     // MARK: - Settings Section
 
-    private func addSettingsSection(to menu: NSMenu) {
+    private func addSettingsSection(to menu: NSMenu, soundEnabled: Bool) {
         let settingsHeader = NSMenuItem(title: "Settings", action: nil, keyEquivalent: "")
         settingsHeader.attributedTitle = styledString("⚙️  Settings", font: headerFont)
         menu.addItem(settingsHeader)
+
+        // Sound toggle
+        let soundText = soundEnabled ? "  🔔 Sound: ON" : "  🔕 Sound: OFF"
+        let soundItem = NSMenuItem(
+            title: soundText,
+            action: #selector(handleToggleSound),
+            keyEquivalent: ""
+        )
+        soundItem.target = self
+        soundItem.attributedTitle = styledString(soundText, font: monoFont)
+        menu.addItem(soundItem)
 
         // Interval
         let intervalItem = NSMenuItem(title: "Interval", action: nil, keyEquivalent: "")
@@ -188,9 +188,11 @@ class MenuBuilder: NSObject {
     // MARK: - Footer Section
 
     private func addFooterSection(to menu: NSMenu) {
-        let aboutItem = NSMenuItem(title: "About Claude Monitor v1.0.0", action: nil, keyEquivalent: "")
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        let aboutText = "About Claude Monitor v\(version)"
+        let aboutItem = NSMenuItem(title: aboutText, action: nil, keyEquivalent: "")
         aboutItem.attributedTitle = styledString(
-            "About Claude Monitor v1.0.0",
+            aboutText,
             font: monoFont,
             color: .secondaryLabelColor
         )
@@ -217,6 +219,10 @@ class MenuBuilder: NSObject {
 
     @objc private func handleQuit() {
         delegate?.menuBuilderDidRequestQuit()
+    }
+
+    @objc private func handleToggleSound() {
+        delegate?.menuBuilderDidToggleSound()
     }
 
     // MARK: - Helpers

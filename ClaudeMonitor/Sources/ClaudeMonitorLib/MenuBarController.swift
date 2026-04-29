@@ -1,17 +1,20 @@
 import Cocoa
 
-/// NSStatusItem を管理し、Timer で ShellRunner を呼び出すコントローラー
+/// NSStatusItem を管理し、Timer で SessionCollector を呼び出すコントローラー
 class MenuBarController: NSObject, MenuBuilderDelegate {
     let statusItem: NSStatusItem
-    let shellRunner: ShellRunner
+    let collector: SessionCollector
     let menuBuilder: MenuBuilder
+    let soundNotifier: SoundNotifier
+    /// openInTerminal 用のスクリプトディレクトリ（AppDelegate から注入）
+    var scriptsDirectory: URL?
     private var timer: Timer?
     private var currentData: MonitorData?
-    private var jqAvailable: Bool = true
 
-    init(shellRunner: ShellRunner, menuBuilder: MenuBuilder) {
-        self.shellRunner = shellRunner
+    init(collector: SessionCollector, menuBuilder: MenuBuilder, soundNotifier: SoundNotifier) {
+        self.collector = collector
         self.menuBuilder = menuBuilder
+        self.soundNotifier = soundNotifier
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         super.init()
         setupIcon()
@@ -39,15 +42,18 @@ class MenuBarController: NSObject, MenuBuilderDelegate {
     func refresh() {
         Task {
             do {
-                let data = try await shellRunner.collectData()
-                // jq チェックもバックグラウンドで実行（メインスレッドブロック回避）
-                let jqOk = await Task.detached {
-                    self.shellRunner.checkJqAvailable()
-                }.value
+                let data = try await collector.collectData()
                 await MainActor.run {
                     self.currentData = data
-                    self.jqAvailable = jqOk
                     self.updateStatusBar(with: data.summary)
+                    // DEBUG: セッション状態をログ出力
+                    for s in data.sessions {
+                        print("  [\(s.tty)] \(s.status.rawValue) cpu=\(s.cpu) elapsed=\(s.elapsed.map(String.init) ?? "nil") project=\(s.project)")
+                    }
+                    let result = self.soundNotifier.processSessionUpdate(data.sessions)
+                    if result != .none && result != .initializing {
+                        print("  🔊 SoundNotifier: \(result)")
+                    }
                 }
             } catch {
                 await MainActor.run {
@@ -106,6 +112,10 @@ class MenuBarController: NSObject, MenuBuilderDelegate {
         NSApp.terminate(nil)
     }
 
+    func menuBuilderDidToggleSound() {
+        soundNotifier.isEnabled.toggle()
+    }
+
     // MARK: - Private
 
     private func setupIcon() {
@@ -128,7 +138,7 @@ class MenuBarController: NSObject, MenuBuilderDelegate {
     @objc private func statusItemClicked(_ sender: Any?) {
         let menu = menuBuilder.buildMenu(
             data: currentData,
-            jqAvailable: jqAvailable
+            soundEnabled: soundNotifier.isEnabled
         )
         statusItem.menu = menu
         statusItem.button?.performClick(nil)
@@ -152,13 +162,6 @@ class MenuBarController: NSObject, MenuBuilderDelegate {
             button.title = ""
         }
 
-        // jq チェック（refresh() 内で非同期更新済み）
-        if !jqAvailable {
-            button.attributedTitle = NSAttributedString(
-                string: " !",
-                attributes: [.foregroundColor: NSColor.red]
-            )
-        }
     }
 
     private func updateStatusBarError() {
@@ -172,8 +175,10 @@ class MenuBarController: NSObject, MenuBuilderDelegate {
     private func openInTerminal() {
         // Terminal.app で claude-monitor.sh --watch を起動
         // open -a Terminal は --args を引数として渡せないため、一時ランチャースクリプトを生成する
-        // 参考: bin/claude-monitor-window.sh の Terminal 起動方式
-        let scriptsDir = shellRunner.scriptsDirectory
+        guard let scriptsDir = scriptsDirectory else {
+            print("Claude Monitor: scriptsDirectory is nil, cannot open Terminal")
+            return
+        }
         let binDir = scriptsDir.deletingLastPathComponent().appendingPathComponent("bin")
         let monitorScript = binDir.appendingPathComponent("claude-monitor.sh").path
 

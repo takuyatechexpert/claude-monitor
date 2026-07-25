@@ -12,12 +12,13 @@ clawdちゃん（Claude のピクセルアート）がメニューバーに常�
 - **メニューバー常駐**: clawdちゃんアイコンがセッション状態をリアルタイム表示（5秒間隔）
 - **ドロップダウンメニュー**: クリックで各セッションの詳細を確認
 - **承認待ち検知**: ツール承認待ち（WAIT）をオレンジ色で緊急表示
-- **自動セットアップ**: 初回起動時に Stop hook を自動登録
+- **自動セットアップ**: 初回起動時に Stop / PermissionRequest hook を自動登録
 - **ターミナル表示**: ピクセルアート付きの詳細ビュー（watch mode）も利用可能
 
 ## Requirements
 
 - macOS 13.0 (Ventura) 以降
+- Claude Code CLI v2.1.x 以降（`claude agents --json` に対応したバージョン）
 - `jq` (`brew install jq`)
 
 ## Install
@@ -51,7 +52,7 @@ cd ~/projects/claude-monitor
 ```
 
 install.sh が行うこと:
-1. `~/.claude/settings.json` に Stop hook を登録
+1. `~/.claude/settings.json` に Stop / PermissionRequest hook を登録（既存 hook は保持）
 2. シェル rc に PATH を追加
 3. 状態ディレクトリ (`$TMPDIR/claude-monitor-state/`) を作成
 
@@ -72,7 +73,7 @@ install.sh が行うこと:
 | 💤N | idle: アイドル状態 | 低 |
 
 - WAIT がある場合、テキスト全体がオレンジ色になり緊急度を示します
-- RUN/BSY（実行中）のみの場合はセッション数を表示します
+- RUN（実行中）のみの場合はセッション数を表示します
 - セッションがない場合は clawdちゃんアイコンのみ表示します
 
 ### 表示例
@@ -91,19 +92,18 @@ install.sh が行うこと:
 clawdちゃんアイコンをクリックすると詳細を表示:
 
 - **Summary**: セッション数、CPU%、メモリ%、各ステータスの内訳
-- **Sessions**: セッションごとの状態・プロジェクト名・CPU使用率
+- **Sessions**: セッションごとの状態・セッション名・プロジェクト名・CPU使用率（WAIT の場合は待機理由 detail を `⚡` 付きで表示）
 - **Actions**: リフレッシュ、ターミナルで開く
-- **Settings**: Launch at Login、Stop Hook 状態
+- **Settings**: 更新間隔（Interval）の表示。Stop / PermissionRequest hook は初回起動時に自動登録される
 
 ## ターミナル表示
 
 ```bash
-# 1回表示
+# watch mode（1秒間隔、デフォルト。引数なしで起動）
 claude-monitor.sh
 
-# watch mode（2秒間隔、デフォルト）
-claude-monitor.sh --watch
-claude-monitor.sh -w
+# 1回だけ表示
+claude-monitor.sh --once
 
 # watch mode（5秒間隔）
 claude-monitor.sh -w 5
@@ -111,13 +111,14 @@ claude-monitor.sh -w 5
 
 ## Status
 
-| Badge  | 意味 |
-|--------|------|
-| `RUN`  | プロセスが Running 状態 |
-| `BSY`  | CPU 5% 以上で処理中 |
-| `WAIT` | ツール承認待ち（ユーザー入力待ち） |
-| `DONE` | タスク完了（経過時間表示） |
-| `idle` | アイドル（未完了 or 新規セッション） |
+セッション状態は `claude agents --json` の `status` / `state` を SSOT に判定します。
+
+| Badge  | 意味 | 検知条件（agents） |
+|--------|------|--------------------|
+| `RUN`  | 応答生成中 | `status: busy` または `generating` |
+| `WAIT` | ツール承認待ち（ユーザー入力待ち） | `status: waiting` または `state: blocked` |
+| `DONE` | タスク完了（経過時間表示） | `status: idle` かつ Stop hook の記録あり |
+| `idle` | アイドル（未完了 or 新規セッション） | `status: idle` かつ記録なし |
 
 ## Configuration
 
@@ -146,14 +147,21 @@ cd ~/projects/claude-monitor
 
 ## How it works
 
+検知は `claude agents --json` のポーリングを主軸とし、hook は補助的にタイムスタンプを記録します。
+
 ```
-Claude Code の応答が停止
-  → Stop hook 発火
-  → $TMPDIR/claude-monitor-state/<tty> にタイムスタンプ + transcript パスを記録
-  → monitor が transcript の stop_reason を確認
-    → tool_use  → WAIT（ツール承認待ち）
-    → end_turn  → DONE（タスク完了）+ 経過時間を表示
+claude agents --json（5秒間隔でポーリング）
+  → status: busy / generating            → RUN（応答生成中）
+  → status: waiting / state: blocked      → WAIT（ツール承認待ち）
+  → status: idle + Stop hook の記録あり    → DONE（完了 + 経過時間）
+  → status: idle + 記録なし                → idle
+
+hook（sessionId をキーに $TMPDIR/claude-monitor-state/ へ記録）
+  → Stop 発火              → stop-<session_id>（完了時刻）
+  → PermissionRequest 発火 → perm-<session_id>（承認待ち開始時刻 + ツール名）
 ```
+
+WAIT の解除は agents ポーリング結果で常に上書きされるため、hook 側に削除処理は不要です。
 
 ## Project Structure
 
@@ -178,6 +186,7 @@ claude-monitor/
 ├── bin/                            # ターミナル CLI
 │   ├── claude-monitor.sh
 │   ├── claude-stop-hook.sh
+│   ├── claude-permission-hook.sh
 │   └── claude-monitor-window.sh
 ├── lib/
 │   └── claude-monitor-core.sh     # 共通データ収集ライブラリ

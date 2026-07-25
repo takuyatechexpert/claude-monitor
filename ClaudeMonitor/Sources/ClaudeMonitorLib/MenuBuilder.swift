@@ -102,8 +102,8 @@ class MenuBuilder: NSObject {
         menu.addItem(statsItem)
 
         let breakdownText = String(
-            format: "  🟢 %d Active  🟡 %d Busy  🟣 %d Wait  🔵 %d Done  ⚪ %d Idle",
-            summary.running, summary.busy, summary.wait, summary.done, summary.idle
+            format: "  🟢 %d Active  🟣 %d Wait  🔵 %d Done  ⚪ %d Idle",
+            summary.running, summary.wait, summary.done, summary.idle
         )
         let breakdownItem = NSMenuItem(title: breakdownText, action: nil, keyEquivalent: "")
         breakdownItem.attributedTitle = styledString(breakdownText, font: monoFont)
@@ -121,6 +121,10 @@ class MenuBuilder: NSObject {
             let icon = statusIcon(for: session.status)
             let color = statusColor(for: session.status)
 
+            // セッション名を14文字に切り詰め・パディング（name は常に非空）
+            let name = String(session.name.prefix(14))
+                .padding(toLength: 14, withPad: " ", startingAt: 0)
+
             // プロジェクト名を18文字に切り詰め・パディング
             let project = String(session.project.prefix(18))
                 .padding(toLength: 18, withPad: " ", startingAt: 0)
@@ -131,13 +135,21 @@ class MenuBuilder: NSObject {
                 elapsedStr = "  \(Session.formatElapsed(elapsed)) ago"
             }
 
+            // WAIT 時は待機理由（detail）を表示
+            var detailStr = ""
+            if session.status == .wait && !session.detail.isEmpty {
+                detailStr = "  ⚡ \(session.detail)"
+            }
+
             let text = String(
-                format: "  %@ %-4s  %@  CPU:%5.1f%%%@",
+                format: "  %@ %-4s  %@  %@  CPU:%5.1f%%%@%@",
                 icon,
                 (session.status.rawValue as NSString).utf8String!,
+                name,
                 project,
                 session.cpu,
-                elapsedStr
+                elapsedStr,
+                detailStr
             )
 
             let item = NSMenuItem(title: text, action: nil, keyEquivalent: "")
@@ -224,7 +236,6 @@ class MenuBuilder: NSObject {
     private func statusIcon(for status: SessionStatus) -> String {
         switch status {
         case .run:  return "🟢"
-        case .busy: return "🟡"
         case .wait: return "🟣"
         case .done: return "🔵"
         case .idle: return "⚪"
@@ -234,7 +245,6 @@ class MenuBuilder: NSObject {
     private func statusColor(for status: SessionStatus) -> NSColor {
         switch status {
         case .run:  return NSColor(red: 0.196, green: 0.804, blue: 0.196, alpha: 1.0) // #32CD32
-        case .busy: return NSColor(red: 1.0,   green: 0.843, blue: 0.0,   alpha: 1.0) // #FFD700
         case .wait: return NSColor(red: 0.729, green: 0.333, blue: 0.827, alpha: 1.0) // #BA55D3
         case .done: return NSColor(red: 0.255, green: 0.412, blue: 0.882, alpha: 1.0) // #4169E1
         case .idle: return .secondaryLabelColor

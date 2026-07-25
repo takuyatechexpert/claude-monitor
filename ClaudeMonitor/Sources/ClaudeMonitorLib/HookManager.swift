@@ -1,99 +1,108 @@
 import Foundation
 
-/// Claude Code の Stop hook 登録と LaunchAgent 管理を行うサービス
+/// Claude Code の hook 登録（Stop / PermissionRequest）と LaunchAgent 管理を行うサービス
 class HookManager {
-    let hookScriptPath: URL
+    /// hook スクリプトの配置ディレクトリ（.app では Scripts/、開発時は lib/）
+    let scriptsDirectory: URL
 
     private let settingsPath: String
     private let launchAgentPath: String
     private let launchAgentLabel = "com.claude-monitor.app"
 
-    init(hookScriptPath: URL) {
-        self.hookScriptPath = hookScriptPath
-        self.settingsPath = NSHomeDirectory() + "/.claude/settings.json"
+    /// 登録対象の hook 定義（イベント名 ↔ スクリプトファイル名）
+    private static let hookDefinitions: [(event: String, scriptName: String)] = [
+        ("Stop", "claude-stop-hook.sh"),
+        ("PermissionRequest", "claude-permission-hook.sh")
+    ]
+
+    init(scriptsDirectory: URL) {
+        self.scriptsDirectory = scriptsDirectory
+        // テスト時は CLAUDE_MONITOR_SETTINGS で一時ファイルに差し替え可能（実 settings.json を汚さない）
+        if let override = ProcessInfo.processInfo.environment["CLAUDE_MONITOR_SETTINGS"], !override.isEmpty {
+            self.settingsPath = override
+        } else {
+            self.settingsPath = NSHomeDirectory() + "/.claude/settings.json"
+        }
         self.launchAgentPath = NSHomeDirectory() + "/Library/LaunchAgents/com.claude-monitor.app.plist"
     }
 
-    // MARK: - Stop Hook
+    // MARK: - Hook Registration
 
-    /// Stop hook が settings.json に登録済みか確認
-    func isHookRegistered() -> Bool {
+    /// hook スクリプトの絶対パスを解決
+    private func hookScriptPath(for scriptName: String) -> URL {
+        scriptsDirectory.appendingPathComponent(scriptName)
+    }
+
+    /// 指定イベントの hook が settings.json に登録済みか確認。
+    /// 判定はコマンド文字列に scriptName を含むかで行う。
+    func isHookRegistered(event: String, scriptName: String) -> Bool {
         guard let data = FileManager.default.contents(atPath: settingsPath),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let hooks = json["hooks"] as? [String: Any],
-              let stopArray = hooks["Stop"] as? [[String: Any]] else {
+              let eventArray = hooks[event] as? [[String: Any]] else {
             return false
         }
 
-        let hookPath = hookScriptPath.path
-        return stopArray.contains { entry in
+        return eventArray.contains { entry in
             guard let innerHooks = entry["hooks"] as? [[String: Any]] else { return false }
             return innerHooks.contains { hook in
                 guard let command = hook["command"] as? String else { return false }
-                return command.contains("claude-stop-hook.sh") || command.contains(hookPath)
+                return command.contains(scriptName)
             }
         }
     }
 
-    /// べき等な hook 登録
-    /// - 未登録: hooks.Stop 配列に追加
-    /// - 登録済みだがパスが異なる: パスを更新
-    /// - 既に正しく登録済み: 何もしない
-    func ensureHookRegistered() throws {
-        let hookPath = hookScriptPath.path
+    /// Stop / PermissionRequest の 2 hook をべき等に登録する。
+    /// - hook スクリプトが存在しないイベントは登録を skip（開発時に lib/ の死にパスを実 settings.json へ登録する事故を防ぐ）
+    /// - hook ごとに個別判定（Stop 登録済みでも PermissionRequest 未登録なら追記）
+    /// - 既存 settings.json の他エントリは保持（additive merge）
+    func ensureHooksRegistered() throws {
         let fm = FileManager.default
 
-        // settings.json を読み込み（存在しなければ空辞書）
+        // settings.json を読み込む。
+        // - ファイルが存在しない → 空辞書から新規作成
+        // - ファイルは存在するがパース不能 → throw して中断（[:] 書き戻しでユーザーの既存設定を全消去しないため）
         var json: [String: Any]
-        if let data = fm.contents(atPath: settingsPath),
-           let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+        if let data = fm.contents(atPath: settingsPath) {
+            guard let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw HookManagerError.settingsUnparsable(settingsPath)
+            }
             json = parsed
         } else {
             json = [:]
         }
 
         var hooks = json["hooks"] as? [String: Any] ?? [:]
-        var stopArray = hooks["Stop"] as? [[String: Any]] ?? []
+        var didChange = false
 
-        let hookCommand = hookPath
-        let newHookEntry: [String: Any] = [
-            "type": "command",
-            "command": hookCommand,
-            "timeout": 5000
-        ]
+        for definition in Self.hookDefinitions {
+            let scriptURL = hookScriptPath(for: definition.scriptName)
 
-        // 既存エントリを検索
-        var found = false
-        for (i, entry) in stopArray.enumerated() {
-            guard var innerHooks = entry["hooks"] as? [[String: Any]] else { continue }
-            for (j, hook) in innerHooks.enumerated() {
-                guard let command = hook["command"] as? String else { continue }
-                if command.contains("claude-stop-hook.sh") {
-                    if command == hookCommand {
-                        // 既に正しく登録済み
-                        return
-                    }
-                    // パスが異なる → 更新
-                    innerHooks[j] = newHookEntry
-                    var updatedEntry = entry
-                    updatedEntry["hooks"] = innerHooks
-                    stopArray[i] = updatedEntry
-                    found = true
-                    break
-                }
+            // hook スクリプトが存在しなければ skip（死にパス登録防止）
+            guard fm.fileExists(atPath: scriptURL.path) else { continue }
+
+            // 既に登録済みなら skip（hook ごとの個別判定）
+            if isHookRegistered(event: definition.event, scriptName: definition.scriptName) {
+                continue
             }
-            if found { break }
-        }
 
-        if !found {
-            // 新規追加
-            let stopEntry: [String: Any] = [
+            let newHookEntry: [String: Any] = [
+                "type": "command",
+                "command": scriptURL.path,
+                "timeout": 5
+            ]
+            let eventEntry: [String: Any] = [
                 "hooks": [newHookEntry]
             ]
-            stopArray.append(stopEntry)
+
+            var eventArray = hooks[definition.event] as? [[String: Any]] ?? []
+            eventArray.append(eventEntry)
+            hooks[definition.event] = eventArray
+            didChange = true
         }
 
-        hooks["Stop"] = stopArray
+        guard didChange else { return }
+
         json["hooks"] = hooks
 
         // ディレクトリが存在しなければ作成
@@ -169,11 +178,14 @@ class HookManager {
 /// HookManager のエラー型
 enum HookManagerError: Error, LocalizedError {
     case appPathNotFound
+    case settingsUnparsable(String)
 
     var errorDescription: String? {
         switch self {
         case .appPathNotFound:
             return "Could not resolve application path for LaunchAgent"
+        case .settingsUnparsable(let path):
+            return "Existing settings.json could not be parsed; aborting to avoid overwriting user settings: \(path)"
         }
     }
 }

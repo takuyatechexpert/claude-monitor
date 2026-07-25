@@ -13,11 +13,20 @@ public class AppDelegate: NSObject, NSApplicationDelegate {
         // 1. スクリプトパスを解決
         let scriptsDir = Self.resolveScriptsDirectory()
 
-        // 2. サービス層を初期化（Stop hook 不要 — transcript 直接参照で WAIT/DONE 判定）
+        // 2. hook を登録（Stop / PermissionRequest）。hook スクリプトが存在するときのみ登録され、
+        //    失敗しても print で握りつぶしてアプリの起動は継続する
+        let hookManager = HookManager(scriptsDirectory: scriptsDir)
+        do {
+            try hookManager.ensureHooksRegistered()
+        } catch {
+            print("Claude Monitor: hook registration failed — \(error.localizedDescription)")
+        }
+
+        // 3. サービス層を初期化
         let shellRunner = ShellRunner(scriptsDirectory: scriptsDir)
         let menuBuilder = MenuBuilder()
 
-        // 3. UI コントローラーを初期化・開始
+        // 4. UI コントローラーを初期化・開始
         menuBarController = MenuBarController(
             shellRunner: shellRunner,
             menuBuilder: menuBuilder

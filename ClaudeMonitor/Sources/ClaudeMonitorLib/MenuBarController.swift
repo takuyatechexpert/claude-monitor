@@ -81,7 +81,7 @@ class MenuBarController: NSObject, MenuBuilderDelegate {
             parts.append("💤\(summary.idle)")
         }
 
-        // 全て RUN/BSY の場合はセッション数を表示
+        // 全て RUN の場合はセッション数を表示
         if parts.isEmpty {
             parts.append("\(summary.total)")
         }

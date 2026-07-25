@@ -122,6 +122,14 @@ else
     err "claude-stop-hook.sh が見つかりません: $PROJECT_ROOT/bin/claude-stop-hook.sh"
 fi
 
+if [ -f "$PROJECT_ROOT/bin/claude-permission-hook.sh" ]; then
+    cp "$PROJECT_ROOT/bin/claude-permission-hook.sh" "$APP_BUNDLE/Contents/Resources/Scripts/"
+    chmod +x "$APP_BUNDLE/Contents/Resources/Scripts/claude-permission-hook.sh"
+    info "claude-permission-hook.sh をコピー"
+else
+    err "claude-permission-hook.sh が見つかりません: $PROJECT_ROOT/bin/claude-permission-hook.sh"
+fi
+
 # ターミナル版 CLI もバンドルに含める（Open in Terminal 用）
 if [ -f "$PROJECT_ROOT/bin/claude-monitor.sh" ]; then
     cp "$PROJECT_ROOT/bin/claude-monitor.sh" "$APP_BUNDLE/Contents/Resources/Scripts/"

@@ -1,6 +1,7 @@
 #!/bin/bash
-# Claude Code Stop Hook - セッション完了時に状態を記録
-# claude-monitor 用: $STATE_DIR/<tty> に完了時刻(epoch)とtranscript_pathを書き出す
+# Claude Code Stop Hook - セッション完了時刻を記録
+# claude-monitor 用: $STATE_DIR/stop-<session_id> に完了時刻(epoch)を1行書き出す。
+# 検知の主は `claude agents --json`。この hook は DONE の起点時刻を補助的に提供する。
 
 INPUT=$(cat)
 
@@ -10,26 +11,15 @@ if [ "$STOP_ACTIVE" = "true" ]; then
   exit 0
 fi
 
-# TTYを特定（親プロセスのTTYを取得）
-TTY=$(ps -o tty= -p $PPID 2>/dev/null | tr -d ' ' | sed 's/^tty//')
-if [ -z "$TTY" ] || [ "$TTY" = "??" ]; then
-  TTY=$(ps -o tty= -p $(ps -o ppid= -p $PPID 2>/dev/null | tr -d ' ') 2>/dev/null | tr -d ' ' | sed 's/^tty//')
-fi
-
-if [ -z "$TTY" ] || [ "$TTY" = "??" ]; then
+# session_id を取得（空なら何もしない）
+SESSION_ID=$(echo "$INPUT" | jq -r '.session_id // empty')
+if [ -z "$SESSION_ID" ]; then
   exit 0
 fi
 
-# transcript_path を取得
-TRANSCRIPT=$(echo "$INPUT" | jq -r '.transcript_path // ""')
-
-# 状態ファイルに書き出し（1行目: epoch, 2行目: transcript_path）
+# 状態ファイルに完了時刻(epoch)を1行で書き出し
 STATE_DIR="${CLAUDE_MONITOR_STATE_DIR:-${TMPDIR}claude-monitor-state}"
 mkdir -p "$STATE_DIR"
-
-{
-  date '+%s'
-  echo "$TRANSCRIPT"
-} > "$STATE_DIR/$TTY"
+date '+%s' > "$STATE_DIR/stop-$SESSION_ID"
 
 exit 0

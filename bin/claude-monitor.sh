@@ -27,8 +27,10 @@ BG_MAGENTA='\033[45;37m'
 # ── Bar rendering ──
 cpu_bar() {
     local val=$1 width=10
-    local filled=$(echo "$val * $width / 100" | bc 2>/dev/null)
-    [[ -z "$filled" ]] && filled=0
+    # val は "%.1f" 形式の小数文字列。整数部だけ取り出して整数演算する（bc 依存を排除）
+    local int_val=${val%%.*}
+    [[ "$int_val" != <-> ]] && int_val=0
+    local filled=$(( int_val * width / 100 ))
     (( filled > width )) && filled=$width
     local empty=$((width - filled))
     local bar=""
@@ -56,8 +58,24 @@ render() {
     local now=$(date '+%H:%M:%S')
     local today=$(date '+%Y-%m-%d')
 
+    # ── Collect data via core lib（ヘッダーの総数表示にも使うため先に収集） ──
+    local datafile=$(mktemp)
+    cm_collect_sessions > "$datafile"
+
+    # ── Compute summary（v2: 7列） ──
+    local summary
+    summary=$(cm_compute_summary < "$datafile")
+    local total running wait_count done_count idle_count total_cpu total_mem
+    total=$(echo "$summary" | cut -f1)
+    running=$(echo "$summary" | cut -f2)
+    wait_count=$(echo "$summary" | cut -f3)
+    done_count=$(echo "$summary" | cut -f4)
+    idle_count=$(echo "$summary" | cut -f5)
+    total_cpu=$(echo "$summary" | cut -f6)
+    total_mem=$(echo "$summary" | cut -f7)
+
     # ── Header: pixel art Claude-chan + title ──
-    local sessions=$(ps aux | grep '[c]laude' | grep -v grep | grep -v claude-monitor | awk '$2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]/' | wc -l | tr -d ' ')
+    local sessions="$total"
 
     # Pixel map (10x10 compact version)
     # ' '=dark  '.'=orange  '#'=black(eyes)
@@ -99,23 +117,6 @@ render() {
     done
     echo ""
 
-    # ── Collect data via core lib ──
-    local datafile=$(mktemp)
-    cm_collect_sessions > "$datafile"
-
-    # ── Compute summary ──
-    local summary
-    summary=$(cm_compute_summary < "$datafile")
-    local total running busy wait_count done_count idle_count total_cpu total_mem
-    total=$(echo "$summary" | cut -f1)
-    running=$(echo "$summary" | cut -f2)
-    busy=$(echo "$summary" | cut -f3)
-    wait_count=$(echo "$summary" | cut -f4)
-    done_count=$(echo "$summary" | cut -f5)
-    idle_count=$(echo "$summary" | cut -f6)
-    total_cpu=$(echo "$summary" | cut -f7)
-    total_mem=$(echo "$summary" | cut -f8)
-
     # ── Summary cards ──
     printf '  %b┌─────────┬──────────┬──────────┐%b\n' "$D" "$RST"
     printf '  %b│%b %bSessions%b%b│%b %bCPU%b      %b│%b %bMemory%b   %b│%b\n' \
@@ -126,19 +127,28 @@ render() {
         "$CYAN" "${total_mem}%" "$RST" "$D" "$RST"
     printf '  %b└─────────┴──────────┴──────────┘%b\n' "$D" "$RST"
 
-    # Status badges
-    printf '   %b %s Active %b  %b %s Busy %b  %b %s Wait %b  %b %s Done %b  %b %s Idle %b\n' \
-        "$BG_GREEN" "$running" "$RST" "$BG_YELLOW" "$busy" "$RST" \
+    # Status badges（Active/Wait/Done/Idle の 4 分類）
+    printf '   %b %s Active %b  %b %s Wait %b  %b %s Done %b  %b %s Idle %b\n' \
+        "$BG_GREEN" "$running" "$RST" \
         "$BG_MAGENTA" "$wait_count" "$RST" "$BG_CYAN" "$done_count" "$RST" "$BG_DIM" "$idle_count" "$RST"
     echo ""
 
     # ── Table ──
-    printf '  %b%-6s  %-6s  %-17s  %-6s  %-22s  %s%b\n' "$D" "TTY" "STATUS" "CPU" "MEM%" "PROJECT" "STARTED" "$RST"
-    printf '  %b─%.0s' "$D"; printf '─%.0s' {1..76}; printf '%b\n' "$RST"
+    printf '  %b%-14s  %-6s  %-17s  %-6s  %-22s  %s%b\n' "$D" "SESSION" "STATUS" "CPU" "MEM%" "PROJECT" "STARTED" "$RST"
+    printf '  %b─%.0s' "$D"; printf '─%.0s' {1..84}; printf '%b\n' "$RST"
 
-    local disp_project badge done_info bar pcol
-    while IFS=$'\t' read -r tty sess_status cpu mem project started elapsed; do
-        # Truncate project to 22 chars for display
+    local disp_name disp_project badge done_info bar pcol line
+    local session_id name sess_status cpu mem project started elapsed detail
+    local -a f
+    # tab は空白系 IFS のため read では空フィールド（elapsed 空等）が畳まれて列がずれる。
+    # 行を丸ごと読み、zsh の (@ps) フラグでタブ分割して空フィールドを保持する。
+    while IFS= read -r line; do
+        f=("${(@ps:\t:)line}")
+        session_id="${f[1]}"; name="${f[2]}"; sess_status="${f[3]}"
+        cpu="${f[4]}"; mem="${f[5]}"; project="${f[6]}"; started="${f[7]}"
+        elapsed="${f[8]}"; detail="${f[9]}"
+        # Truncate name to 14 / project to 22 chars for display
+        disp_name=$(printf '%.14s' "$name")
         disp_project=$(printf '%.22s' "$project")
 
         # Status badge - all 6 visible chars wide: " XXXX "
@@ -146,7 +156,6 @@ render() {
         done_info=""
         case "$sess_status" in
             RUN)  badge="$(printf '%b' "${BG_GREEN} RUN  ${RST}")" ;;
-            BSY)  badge="$(printf '%b' "${BG_YELLOW} BSY  ${RST}")" ;;
             WAIT) badge="$(printf '%b' "${BG_MAGENTA} WAIT ${RST}")" ;;
             DONE) badge="$(printf '%b' "${BG_CYAN} DONE ${RST}")" ;;
             *)    badge="$(printf '%b' "${D} idle ${RST}")" ;;
@@ -161,14 +170,18 @@ render() {
         # Project color
         pcol=$(project_color "$disp_project")
 
-        printf '  %b%-6s%b  %s  %s %5s%%  %5s%%  %b%-22s%b  %b%s%b' \
-            "$B" "$tty" "$RST" \
+        printf '  %b%-14s%b  %s  %s %5s%%  %5s%%  %b%-22s%b  %b%s%b' \
+            "$B" "$disp_name" "$RST" \
             "$badge" \
             "$bar" "$cpu" "$mem" \
             "$pcol" "$disp_project" "$RST" \
             "$D" "$started" "$RST"
         if [ -n "$done_info" ]; then
             printf '  %s' "$done_info"
+        fi
+        # WAIT の詳細（waitingFor / tool_name / blocked）を STARTED の後に表示
+        if [ -n "$detail" ]; then
+            printf '  %b⚡ %s%b' "$MAGENTA" "$detail" "$RST"
         fi
         printf '\n'
     done < "$datafile"

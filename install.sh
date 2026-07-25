@@ -4,8 +4,9 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BIN_DIR="$SCRIPT_DIR/bin"
 STATE_DIR="${CLAUDE_MONITOR_STATE_DIR:-${TMPDIR}claude-monitor-state}"
-SETTINGS="$HOME/.claude/settings.json"
-HOOK_CMD="$BIN_DIR/claude-stop-hook.sh"
+SETTINGS="${CLAUDE_MONITOR_SETTINGS:-$HOME/.claude/settings.json}"
+STOP_HOOK_CMD="$BIN_DIR/claude-stop-hook.sh"
+PERM_HOOK_CMD="$BIN_DIR/claude-permission-hook.sh"
 RC_MARKER="# claude-monitor"
 
 echo "==> Installing claude-monitor..."
@@ -13,36 +14,71 @@ echo "==> Installing claude-monitor..."
 # 1. Make scripts executable
 chmod +x "$BIN_DIR/claude-monitor.sh"
 chmod +x "$BIN_DIR/claude-stop-hook.sh"
+chmod +x "$BIN_DIR/claude-permission-hook.sh"
 chmod +x "$BIN_DIR/claude-monitor-window.sh"
 
 # 2. Create state directory
 mkdir -p "$STATE_DIR"
 echo "  State directory: $STATE_DIR"
 
-# 3. Add Stop hook to ~/.claude/settings.json
+# 3. Add hooks (Stop / PermissionRequest) to settings.json
 if [ ! -f "$SETTINGS" ]; then
   echo '{}' > "$SETTINGS"
 fi
 
-# Check if hook already registered
-if grep -q "claude-stop-hook.sh" "$SETTINGS" 2>/dev/null; then
-  echo "  Hook: already registered"
-else
-  # Use jq to merge hook into existing settings
-  if ! command -v jq &>/dev/null; then
-    echo "ERROR: jq is required. Install with: brew install jq"
-    exit 1
+# jq は既存設定を保持したままマージするのに必須
+if ! command -v jq &>/dev/null; then
+  echo "ERROR: jq is required. Install with: brew install jq"
+  exit 1
+fi
+
+# 既存設定を保持したまま深くマージする jq プログラム（配列は連結）
+DEEP_MERGE_JQ='
+  def deep_merge:
+    if length == 0 then null
+    elif length == 1 then .[0]
+    else
+      .[0] as $a | .[1] as $b |
+      if ($a | type) == "object" and ($b | type) == "object" then
+        ($a | keys) + ($b | keys) | unique | map(
+          . as $k |
+          if ($a | has($k)) and ($b | has($k)) then
+            {($k): ([$a[$k], $b[$k]] | deep_merge)}
+          elif ($b | has($k)) then
+            {($k): $b[$k]}
+          else
+            {($k): $a[$k]}
+          end
+        ) | add // {}
+      elif ($a | type) == "array" and ($b | type) == "array" then
+        $a + $b
+      else
+        $b
+      end
+    end;
+  deep_merge
+'
+
+# hook ごとに個別に冪等登録する。
+# v1 導入済み環境（Stop のみ登録済み）でも PermissionRequest を追記できるよう、
+# 判定はスクリプト名単位で行う（Stop 一本の grep に依存しない）。
+register_hook() {
+  local event="$1" hook_cmd="$2" script_name="$3"
+  if grep -q "$script_name" "$SETTINGS" 2>/dev/null; then
+    echo "  Hook($event): already registered"
+    return
   fi
 
-  HOOK_JSON=$(cat <<EOF
+  local hook_json merged
+  hook_json=$(cat <<EOF
 {
   "hooks": {
-    "Stop": [
+    "$event": [
       {
         "hooks": [
           {
             "type": "command",
-            "command": "$HOOK_CMD",
+            "command": "$hook_cmd",
             "timeout": 5
           }
         ]
@@ -53,36 +89,13 @@ else
 EOF
 )
 
-  # Deep merge: preserve existing settings, add/append Stop hook
-  MERGED=$(jq -s '
-    def deep_merge:
-      if length == 0 then null
-      elif length == 1 then .[0]
-      else
-        .[0] as $a | .[1] as $b |
-        if ($a | type) == "object" and ($b | type) == "object" then
-          ($a | keys) + ($b | keys) | unique | map(
-            . as $k |
-            if ($a | has($k)) and ($b | has($k)) then
-              {($k): ([$a[$k], $b[$k]] | deep_merge)}
-            elif ($b | has($k)) then
-              {($k): $b[$k]}
-            else
-              {($k): $a[$k]}
-            end
-          ) | add // {}
-        elif ($a | type) == "array" and ($b | type) == "array" then
-          $a + $b
-        else
-          $b
-        end
-      end;
-    deep_merge
-  ' "$SETTINGS" <(echo "$HOOK_JSON"))
+  merged=$(jq -s "$DEEP_MERGE_JQ" "$SETTINGS" <(echo "$hook_json"))
+  echo "$merged" > "$SETTINGS"
+  echo "  Hook($event): registered in $SETTINGS"
+}
 
-  echo "$MERGED" > "$SETTINGS"
-  echo "  Hook: registered in $SETTINGS"
-fi
+register_hook "Stop" "$STOP_HOOK_CMD" "claude-stop-hook.sh"
+register_hook "PermissionRequest" "$PERM_HOOK_CMD" "claude-permission-hook.sh"
 
 # 4. Add to shell PATH
 add_path() {

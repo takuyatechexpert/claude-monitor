@@ -1,123 +1,27 @@
 # Claude Code Monitor - Core Library
 # source で読み込む前提。shebang なし。zsh/bash 両方で動作する構文のみ使用。
 #
+# 検知は `claude agents --json` を SSOT とし、hook(Stop/PermissionRequest) が
+# 記録する state ファイル（stop-<sid> / perm-<sid>）を DONE 起点時刻・WAIT 詳細の
+# 補助として参照する。
+#
 # 公開関数:
-#   cm_resolve_transcript(pid) → stdout: transcript_path（空文字=解決不可）
-#   cm_check_stop_reason(transcript_path) → stdout: "done"/"wait"/"unknown"
-#   cm_get_last_activity_epoch(transcript_path) → stdout: epoch秒（空文字=取得不可）
-#   cm_elapsed_fmt(seconds)          → stdout: "Xs"/"Xm"/"Xh"/"Xd"
-#   cm_collect_sessions()            → stdout: TSV (tty\tstatus\tcpu\tmem\tproject\tstarted\telapsed)
-#   cm_compute_summary()             → stdin: TSV → stdout: TSV (total\trunning\tbusy\twait\tdone\tidle\ttotal_cpu\ttotal_mem)
+#   cm_elapsed_fmt(seconds)                              → stdout: "Xs"/"Xm"/"Xh"/"Xd"
+#   cm_render_sessions(agents_json, metrics_tsv, now)    → stdout: セッション TSV v2（9列・純粋変換）
+#   cm_collect_sessions()                                → stdout: セッション TSV v2（実運用入口）
+#   cm_compute_summary()                                 → stdin: TSV v2 → stdout: summary TSV v2（7列）
+#
+# セッション TSV v2（9列）:
+#   session_id \t name \t status \t cpu \t mem \t project \t started \t elapsed \t detail
+#   status: RUN|WAIT|DONE|idle（BSY は廃止）
+# summary TSV v2（7列）:
+#   total \t running \t wait \t done \t idle \t total_cpu \t total_mem
 #
 # 公開定数:
 #   CM_CLAUDE_DIR
 
 # ── 定数 ──
 CM_CLAUDE_DIR="${HOME}/.claude"
-
-# ── cm_resolve_transcript ──
-# PID から transcript JSONL のパスを解決
-# Stop hook の state ファイルを優先し、なければ sessions ファイルにフォールバック
-# @param $1: claude プロセスの PID
-# @param $2: TTY（オプション。Stop hook state ファイルの参照に使用）
-# @stdout: transcript ファイルパス（解決不可なら空文字）
-cm_resolve_transcript() {
-    local pid="$1"
-    local tty="$2"
-
-    # 1. Stop hook の state ファイルから transcript パスを取得（最新セッションを反映）
-    if [ -n "$tty" ]; then
-        local state_dir="${CLAUDE_MONITOR_STATE_DIR:-${TMPDIR}claude-monitor-state}"
-        local state_file="${state_dir}/${tty}"
-        if [ -f "$state_file" ]; then
-            local state_transcript
-            state_transcript=$(sed -n '2p' "$state_file")
-            if [ -n "$state_transcript" ] && [ -f "$state_transcript" ]; then
-                echo "$state_transcript"
-                return
-            fi
-        fi
-    fi
-
-    # 2. フォールバック: sessions/<PID>.json から解決
-    local session_file="${CM_CLAUDE_DIR}/sessions/${pid}.json"
-
-    if [ ! -f "$session_file" ]; then
-        return
-    fi
-
-    local session_id cwd
-    session_id=$(jq -r '.sessionId // empty' "$session_file" 2>/dev/null)
-    cwd=$(jq -r '.cwd // empty' "$session_file" 2>/dev/null)
-
-    if [ -z "$session_id" ] || [ -z "$cwd" ]; then
-        return
-    fi
-
-    # cwd → projects ディレクトリ名に変換: /Users/foo/projects/bar → -Users-foo-projects-bar
-    local projects_dir_name
-    projects_dir_name=$(echo "$cwd" | sed 's|[/._]|-|g')
-
-    local transcript="${CM_CLAUDE_DIR}/projects/${projects_dir_name}/${session_id}.jsonl"
-
-    if [ -f "$transcript" ]; then
-        echo "$transcript"
-    fi
-}
-
-# ── cm_check_stop_reason ──
-# transcript の最新 assistant メッセージの stop_reason を判定
-# @param $1: transcript_path
-# @stdout: "done" | "wait" | "unknown"
-cm_check_stop_reason() {
-    local transcript="$1"
-    if [ -z "$transcript" ] || [ ! -f "$transcript" ]; then
-        echo "unknown"
-        return
-    fi
-    local last_assistant
-    last_assistant=$(grep '"role":"assistant"' "$transcript" | tail -1)
-
-    # jq が制御文字でパースに失敗するケースがあるため（Edit の old_string/new_string に
-    # 生の改行が含まれる等）、grep ベースで判定する
-    if echo "$last_assistant" | grep -q '"stop_reason":"tool_use"'; then
-        echo "wait"
-    elif echo "$last_assistant" | grep -q '"stop_reason":"end_turn"'; then
-        echo "done"
-    elif echo "$last_assistant" | grep -q '"type":"tool_use"'; then
-        # stop_reason が null でも content に tool_use があれば WAIT
-        echo "wait"
-    else
-        echo "unknown"
-    fi
-}
-
-# ── cm_get_last_activity_epoch ──
-# transcript の最新 assistant メッセージの timestamp を epoch 秒で取得
-# @param $1: transcript_path
-# @stdout: epoch 秒（取得不可なら空文字）
-cm_get_last_activity_epoch() {
-    local transcript="$1"
-    if [ -z "$transcript" ] || [ ! -f "$transcript" ]; then
-        return
-    fi
-    local ts
-    # jq が制御文字で失敗するケースがあるため grep -o で timestamp を直接抽出
-    ts=$(grep '"role":"assistant"' "$transcript" | tail -1 | grep -o '"timestamp":"[^"]*"' | head -1 | sed 's/"timestamp":"//;s/"//')
-    if [ -z "$ts" ]; then
-        return
-    fi
-    # ISO 8601 文字列 (例: 2026-03-30T16:47:13.586Z) → epoch 秒
-    # macOS の date -j で変換
-    local epoch
-    # ミリ秒部分を除去して date に渡す
-    local ts_clean
-    ts_clean=$(echo "$ts" | sed 's/\.[0-9]*Z$/Z/')
-    epoch=$(date -j -u -f "%Y-%m-%dT%H:%M:%SZ" "$ts_clean" "+%s" 2>/dev/null)
-    if [ -n "$epoch" ]; then
-        echo "$epoch"
-    fi
-}
 
 # ── cm_elapsed_fmt ──
 # 経過時間をフォーマット
@@ -136,163 +40,220 @@ cm_elapsed_fmt() {
     fi
 }
 
-# ── cm_collect_sessions ──
-# セッション情報を収集・集約して TSV 出力
-# @stdout: TSV (tty\tstatus\tcpu\tmem\tproject\tstarted\telapsed)
-#   - status: RUN|BSY|WAIT|DONE|idle
-#   - project: cwdから導出した生の文字列（切り詰めなし）
-#   - elapsed: DONE/WAIT の場合のみ有効（経過秒数）。他は空文字
-cm_collect_sessions() {
-    local now_epoch psfile cwdfile aggfile dedupfile
-    local _cm_pid _cm_cwd _cm_cpu _cm_mem _cm_tty _cm_pstat _cm_started _cm_project
-    local _cm_line _cm_sess_status _cm_elapsed _cm_is_busy _cm_reason _cm_last_epoch
-    now_epoch=$(date '+%s')
+# ── _cm_sanitize（内部） ──
+# TSV 列に混入すると列崩れを起こすタブ・改行を空白に置換する
+# @param $1: 任意の文字列
+# @stdout: サニタイズ済み文字列
+_cm_sanitize() {
+    printf '%s' "$1" | tr '\t\n\r' '   '
+}
 
-    # ps aux から claude プロセスを抽出（有効な TTY を持つもののみ）
-    psfile=$(mktemp)
-    ps aux | grep '[c]laude' | grep -v grep | grep -v claude-monitor | \
-        awk '$2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]/ && $7 != "??"' > "$psfile"
+# ── _cm_state_dir（内部） ──
+# state ファイル（stop-/perm-）を置くディレクトリを解決
+_cm_state_dir() {
+    printf '%s' "${CLAUDE_MONITOR_STATE_DIR:-${TMPDIR}claude-monitor-state}"
+}
 
-    # プロセスなし → 空出力
-    if [ ! -s "$psfile" ]; then
-        rm -f "$psfile"
-        return
-    fi
+# ── cm_render_sessions ──
+# agents JSON と metrics TSV を突き合わせてセッション TSV v2 に変換する純粋関数。
+# 外部プロセス（claude / ps）は一切呼ばない。判定時のみ state ファイルを参照する。
+# @param $1: agents JSON ファイルパス（`claude agents --json` の生出力）
+# @param $2: metrics TSV ファイルパス（pid\tcpu\tmem。無くても可）
+# @param $3: now_epoch（現在時刻の epoch 秒）
+# @stdout: セッション TSV v2（9列）。agents_json が空/不正 JSON なら出力なし(rc=0)
+cm_render_sessions() {
+    local agents_json="$1" metrics_tsv="$2" now_epoch="$3"
+    local state_dir
+    state_dir=$(_cm_state_dir)
 
-    # PID → cwd マッピングを取得（sessions ファイル優先、フォールバックで lsof）
-    cwdfile=$(mktemp)
-    local _cm_pidfile _cm_transcriptfile _cm_sess_file _cm_tr
-    _cm_pidfile=$(mktemp)
-    _cm_transcriptfile=$(mktemp)
-    awk '{print $2, $7}' "$psfile" | while read -r _cm_pid _cm_tty_raw; do
-        _cm_cwd=""
-        # まず sessions ファイルから cwd を取得（高速・正確）
-        _cm_sess_file="${CM_CLAUDE_DIR}/sessions/${_cm_pid}.json"
-        if [ -f "$_cm_sess_file" ]; then
-            _cm_cwd=$(jq -r '.cwd // empty' "$_cm_sess_file" 2>/dev/null)
+    local _cm_sid _cm_name _cm_status _cm_state _cm_waiting _cm_pid _cm_cwd _cm_startedms
+    local _cm_out_status _cm_elapsed _cm_detail _cm_project _cm_started
+    local _cm_cpu _cm_mem _cm_metrics_line
+    local _cm_perm_file _cm_perm_epoch _cm_perm_tool _cm_stop_file _cm_stop_epoch
+
+    # agents JSON を防御パースし、sessionId 欠落エントリはスキップして中間行に変換。
+    # 各フィールドの制御文字を空白へ潰したうえで Unit Separator(0x1f) で連結する。
+    # タブ等の空白系 IFS だと連続区切り（空フィールド）が畳まれて列がずれるため、
+    # 非空白の区切り文字を使い、read で空フィールドを保持できるようにする。不正 JSON なら空出力。
+    jq -r '
+        def clean: (. // "") | tostring | gsub("[\t\n\r]"; " ");
+        .[]? | select((.sessionId // "") != "") | [
+            (.sessionId | clean),
+            (.name | clean),
+            (.status | clean),
+            (.state | clean),
+            (.waitingFor | clean),
+            (.pid | clean),
+            (.cwd | clean),
+            (.startedAt | clean)
+        ] | join("\u001f")
+    ' "$agents_json" 2>/dev/null | while IFS=$'\x1f' read -r \
+        _cm_sid _cm_name _cm_status _cm_state _cm_waiting _cm_pid _cm_cwd _cm_startedms; do
+
+        # name: 欠落時は sessionId 先頭 8 文字
+        if [ -z "$_cm_name" ]; then
+            _cm_name="${_cm_sid:0:8}"
         fi
-        # フォールバック: lsof
-        if [ -z "$_cm_cwd" ]; then
-            _cm_cwd=$(lsof -a -p "$_cm_pid" -d cwd -Fn 2>/dev/null | grep '^n/' | head -1 | sed 's/^n//')
-        fi
-        echo "${_cm_pid}|${_cm_cwd}" >> "$cwdfile"
-        # PID と TTY のペアを記録（transcript 解決で TTY が必要）
-        echo "${_cm_pid}|${_cm_tty_raw}" >> "$_cm_pidfile"
-    done
 
-    # PID → transcript パスのマッピングを事前構築（TTY 経由で Stop hook state も参照）
-    while IFS='|' read -r _cm_pid _cm_tty_raw; do
-        _cm_tr=$(cm_resolve_transcript "$_cm_pid" "$_cm_tty_raw")
-        if [ -n "$_cm_tr" ]; then
-            echo "${_cm_pid}|${_cm_tr}" >> "$_cm_transcriptfile"
+        # metrics 突き合わせ（pid join）。取れなければ 0.0
+        _cm_cpu="0.0"
+        _cm_mem="0.0"
+        if [ -n "$_cm_pid" ] && [ -f "$metrics_tsv" ]; then
+            _cm_metrics_line=$(awk -F'\t' -v p="$_cm_pid" '$1==p{print $2"\t"$3; exit}' "$metrics_tsv" 2>/dev/null)
+            if [ -n "$_cm_metrics_line" ]; then
+                _cm_cpu=$(printf '%.1f' "${_cm_metrics_line%%$'\t'*}" 2>/dev/null || printf '0.0')
+                _cm_mem=$(printf '%.1f' "${_cm_metrics_line##*$'\t'}" 2>/dev/null || printf '0.0')
+            fi
         fi
-    done < "$_cm_pidfile"
-    rm -f "$_cm_pidfile"
 
-    # TTY 単位で集約（PID も保持して transcript 解決に使う）
-    aggfile=$(mktemp)
-    sort -k7 "$psfile" | while IFS= read -r _cm_line; do
-        _cm_pid=$(echo "$_cm_line" | awk '{print $2}')
-        _cm_cpu=$(echo "$_cm_line" | awk '{print $3}')
-        _cm_mem=$(echo "$_cm_line" | awk '{print $4}')
-        _cm_tty=$(echo "$_cm_line" | awk '{print $7}')
-        _cm_pstat=$(echo "$_cm_line" | awk '{print $8}')
-        _cm_started=$(echo "$_cm_line" | awk '{print $9}')
-        _cm_cwd=$(grep "^${_cm_pid}|" "$cwdfile" | cut -d'|' -f2)
+        # project: 特定の一時領域配下は "-"、それ以外は projects プレフィクス除去
         _cm_project="-"
         if [ -n "$_cm_cwd" ]; then
             if [ "${_cm_cwd#/private/var/}" = "$_cm_cwd" ] && [ "${_cm_cwd#/var/}" = "$_cm_cwd" ] && [ "${_cm_cwd#${TMPDIR}}" = "$_cm_cwd" ]; then
-                _cm_project=$(echo "$_cm_cwd" | sed 's|.*/projects/||;s|^/Users/[^/]*/||')
+                _cm_project=$(printf '%s' "$_cm_cwd" | sed 's|.*/projects/||;s|^/Users/[^/]*/||')
             fi
         fi
-        printf '%s|%s|%s|%s|%s|%s|%s\n' "$_cm_tty" "$_cm_pstat" "$_cm_cpu" "$_cm_mem" "$_cm_project" "$_cm_started" "$_cm_pid" >> "$aggfile"
-    done
-    rm -f "$psfile" "$cwdfile"
 
-    # TTY 単位で重複排除: CPU/MEM 合算、R フラグ優先、project は "-" 以外を優先、PID は最初のものを保持
-    dedupfile=$(mktemp)
-    awk -F'|' '{
-        tty=$1
-        if (!(tty in cpu)) {
-            order[++n] = tty
-            pstat[tty] = $2
-            project[tty] = $5
-            started[tty] = $6
-            pid[tty] = $7
-        }
-        cpu[tty] += $3
-        mem[tty] += $4
-        if ($2 ~ /R/) pstat[tty] = $2
-        if ($5 != "-" && project[tty] == "-") project[tty] = $5
-    } END {
-        for (i=1; i<=n; i++) {
-            t = order[i]
-            printf "%s|%s|%.1f|%.1f|%s|%s|%s\n", t, pstat[t], cpu[t], mem[t], project[t], started[t], pid[t]
-        }
-    }' "$aggfile" > "$dedupfile"
-    rm -f "$aggfile"
+        # started: startedAt(epoch ms) → HH:MM。欠落・非数値は "-"
+        _cm_started="-"
+        if [ -n "$_cm_startedms" ] && [ "$_cm_startedms" -eq "$_cm_startedms" ] 2>/dev/null; then
+            _cm_started=$(date -r "$(( _cm_startedms / 1000 ))" '+%H:%M' 2>/dev/null)
+            [ -z "$_cm_started" ] && _cm_started="-"
+        fi
 
-    # ステータス判定 & TSV 出力
-    # transcript ベースで WAIT/DONE を判定（Stop hook 不要）
-    while IFS='|' read -r _cm_tty _cm_pstat _cm_cpu _cm_mem _cm_project _cm_started _cm_pid; do
-        _cm_sess_status=""
+        # ── 状態判定マトリクス（契約書 §3） ──
+        _cm_out_status=""
         _cm_elapsed=""
-        case "$_cm_pstat" in
-            *R*) _cm_sess_status="RUN" ;;
-            *)
-                _cm_is_busy=$(echo "$_cm_cpu >= 5" | bc 2>/dev/null)
-                if [ "$_cm_is_busy" = "1" ]; then
-                    _cm_sess_status="BSY"
-                else
-                    # transcript から stop_reason を判定
-                    _cm_tr=$(grep "^${_cm_pid}|" "$_cm_transcriptfile" 2>/dev/null | head -1 | cut -d'|' -f2)
-                    if [ -n "$_cm_tr" ]; then
-                        _cm_reason=$(cm_check_stop_reason "$_cm_tr")
-                        if [ "$_cm_reason" = "wait" ]; then
-                            _cm_sess_status="WAIT"
-                        elif [ "$_cm_reason" = "done" ]; then
-                            _cm_sess_status="DONE"
-                        else
-                            _cm_sess_status="idle"
-                        fi
-                        # elapsed: 最新 assistant メッセージからの経過秒数
-                        _cm_last_epoch=$(cm_get_last_activity_epoch "$_cm_tr")
-                        if [ -n "$_cm_last_epoch" ] && [ "$_cm_last_epoch" -gt 0 ] 2>/dev/null; then
-                            _cm_elapsed=$(( now_epoch - _cm_last_epoch ))
-                            # 負の値は0にクランプ
-                            [ "$_cm_elapsed" -lt 0 ] 2>/dev/null && _cm_elapsed=0
-                        fi
-                    else
-                        _cm_sess_status="idle"
-                    fi
+        _cm_detail=""
+        if [ "$_cm_status" = "waiting" ] || [ "$_cm_state" = "blocked" ]; then
+            _cm_out_status="WAIT"
+            _cm_perm_file="${state_dir}/perm-${_cm_sid}"
+            _cm_perm_epoch=""
+            _cm_perm_tool=""
+            if [ -f "$_cm_perm_file" ]; then
+                _cm_perm_epoch=$(sed -n '1p' "$_cm_perm_file")
+                _cm_perm_tool=$(sed -n '2p' "$_cm_perm_file")
+            fi
+            # detail: waitingFor → perm の tool_name → state=blocked なら "blocked" → 空
+            if [ -n "$_cm_waiting" ]; then
+                _cm_detail="$_cm_waiting"
+            elif [ -n "$_cm_perm_tool" ]; then
+                _cm_detail="$_cm_perm_tool"
+            elif [ "$_cm_state" = "blocked" ]; then
+                _cm_detail="blocked"
+            fi
+            # elapsed: perm-<sid> があれば now - perm_epoch（負値は 0 クランプ）
+            if [ -n "$_cm_perm_epoch" ] && [ "$_cm_perm_epoch" -eq "$_cm_perm_epoch" ] 2>/dev/null; then
+                _cm_elapsed=$(( now_epoch - _cm_perm_epoch ))
+                [ "$_cm_elapsed" -lt 0 ] 2>/dev/null && _cm_elapsed=0
+            fi
+        elif [ "$_cm_status" = "busy" ] || [ "$_cm_status" = "generating" ]; then
+            _cm_out_status="RUN"
+        elif [ "$_cm_status" = "idle" ]; then
+            _cm_stop_file="${state_dir}/stop-${_cm_sid}"
+            if [ -f "$_cm_stop_file" ]; then
+                _cm_out_status="DONE"
+                _cm_stop_epoch=$(sed -n '1p' "$_cm_stop_file")
+                if [ -n "$_cm_stop_epoch" ] && [ "$_cm_stop_epoch" -eq "$_cm_stop_epoch" ] 2>/dev/null; then
+                    _cm_elapsed=$(( now_epoch - _cm_stop_epoch ))
+                    [ "$_cm_elapsed" -lt 0 ] 2>/dev/null && _cm_elapsed=0
                 fi
-                ;;
-        esac
-        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$_cm_tty" "$_cm_sess_status" "$_cm_cpu" "$_cm_mem" "$_cm_project" "$_cm_started" "$_cm_elapsed"
-    done < "$dedupfile"
+            else
+                _cm_out_status="idle"
+            fi
+        else
+            # status 欠落・未知の値
+            _cm_out_status="idle"
+        fi
 
-    rm -f "$dedupfile" "$_cm_transcriptfile"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$_cm_sid" \
+            "$(_cm_sanitize "$_cm_name")" \
+            "$_cm_out_status" \
+            "$_cm_cpu" \
+            "$_cm_mem" \
+            "$(_cm_sanitize "$_cm_project")" \
+            "$_cm_started" \
+            "$_cm_elapsed" \
+            "$(_cm_sanitize "$_cm_detail")"
+    done
+
+    # set -o pipefail 下で不正 JSON 時に jq の失敗コードが漏れないよう rc=0 を固定する
+    # （契約 §5.1: agents_json が空/不正 JSON でも出力なしで rc=0）
+    return 0
+}
+
+# ── _cm_resolve_agents_cmd（内部） ──
+# agents コマンドを解決。CM_AGENTS_CMD が優先、無ければ claude を PATH → 既定パスで解決。
+# @stdout: 実行すべきコマンド文字列（解決不能なら空文字）
+_cm_resolve_agents_cmd() {
+    if [ -n "$CM_AGENTS_CMD" ]; then
+        printf '%s' "$CM_AGENTS_CMD"
+        return
+    fi
+    local claude_bin
+    claude_bin=$(command -v claude 2>/dev/null)
+    if [ -z "$claude_bin" ] && [ -x /opt/homebrew/bin/claude ]; then
+        claude_bin="/opt/homebrew/bin/claude"
+    fi
+    if [ -z "$claude_bin" ] && [ -x "${HOME}/.local/bin/claude" ]; then
+        claude_bin="${HOME}/.local/bin/claude"
+    fi
+    if [ -z "$claude_bin" ]; then
+        return
+    fi
+    printf '%s agents --json' "$claude_bin"
+}
+
+# ── cm_collect_sessions ──
+# 実運用入口: agents コマンド実行 + ps メトリクス収集 → cm_render_sessions 呼び出し
+# @stdout: セッション TSV v2（9列）。claude 解決不能なら空出力(rc=0)
+cm_collect_sessions() {
+    local cmd now_epoch json_tmp metrics_tmp pids
+    cmd=$(_cm_resolve_agents_cmd)
+    if [ -z "$cmd" ]; then
+        return 0
+    fi
+
+    now_epoch=$(date '+%s')
+    json_tmp=$(mktemp)
+    metrics_tmp=$(mktemp)
+
+    # agents コマンド実行（CM_AGENTS_CMD は `cat fixtures.json` 等の任意コマンド）
+    eval "$cmd" > "$json_tmp" 2>/dev/null
+
+    # pid を抽出し、あるものだけ ps でメトリクス取得（0 件なら ps を呼ばない）
+    pids=$(jq -r '.[]? | (.pid // empty)' "$json_tmp" 2>/dev/null | paste -sd',' -)
+    if [ -n "$pids" ]; then
+        ps -o pid=,%cpu=,%mem= -p "$pids" 2>/dev/null | \
+            awk 'NF>=3 {print $1"\t"$2"\t"$3}' > "$metrics_tmp"
+    fi
+
+    cm_render_sessions "$json_tmp" "$metrics_tmp" "$now_epoch"
+
+    rm -f "$json_tmp" "$metrics_tmp"
 }
 
 # ── cm_compute_summary ──
 # サマリーメトリクスを計算
-# @stdin: cm_collect_sessions の出力 (TSV)
-# @stdout: 1行 TSV (total\trunning\tbusy\twait\tdone\tidle\ttotal_cpu\ttotal_mem)
+# @stdin: セッション TSV v2（9列。status は 3列目・cpu 4列目・mem 5列目）
+# @stdout: 1行 summary TSV v2 (total\trunning\twait\tdone\tidle\ttotal_cpu\ttotal_mem)
 cm_compute_summary() {
+    # $0 != "" で空行を除外する。呼び出し元が `echo "$DATA"`（空でも改行1つを出す）で
+    # 渡した場合に、その空行を 1 セッションと誤カウントして total/idle が 1 になるのを防ぐ。
+    # 真の空入力（0 バイト）では END のみ実行され total=0 の 1 行を出す（従来挙動を維持）。
     awk -F'\t' '
-    {
+    $0 != "" {
         total++
-        if ($2 == "RUN") running++
-        else if ($2 == "BSY") busy++
-        else if ($2 == "WAIT") wait_c++
-        else if ($2 == "DONE") done_c++
+        if ($3 == "RUN") running++
+        else if ($3 == "WAIT") wait_c++
+        else if ($3 == "DONE") done_c++
         else idle++
-        total_cpu += $3
-        total_mem += $4
+        total_cpu += $4
+        total_mem += $5
     }
     END {
-        if (total == 0) total = 0
-        printf "%d\t%d\t%d\t%d\t%d\t%d\t%.1f\t%.1f\n", \
-            total, running+0, busy+0, wait_c+0, done_c+0, idle+0, total_cpu, total_mem
+        printf "%d\t%d\t%d\t%d\t%d\t%.1f\t%.1f\n", \
+            total+0, running+0, wait_c+0, done_c+0, idle+0, total_cpu+0, total_mem+0
     }'
 }

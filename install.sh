@@ -62,10 +62,40 @@ DEEP_MERGE_JQ='
 # hook ごとに個別に冪等登録する。
 # v1 導入済み環境（Stop のみ登録済み）でも PermissionRequest を追記できるよう、
 # 判定はスクリプト名単位で行う（Stop 一本の grep に依存しない）。
+#
+# 判定は 3 状態:
+#   current … scriptName を含むエントリのコマンドが $hook_cmd と完全一致 → skip
+#   stale   … scriptName を含むが不一致（v1 の死にパス等）→ 該当コマンドを $hook_cmd に置換して自己修復
+#   absent  … scriptName を含むエントリなし → 追記
+# いずれの場合も無関係エントリ・他イベントは保全する。
 register_hook() {
   local event="$1" hook_cmd="$2" script_name="$3"
-  if grep -q "$script_name" "$SETTINGS" 2>/dev/null; then
+
+  local status
+  status=$(jq -r --arg ev "$event" --arg sn "$script_name" --arg cmd "$hook_cmd" '
+    [ .hooks[$ev][]?.hooks[]? | select((.command? // "") | contains($sn)) ] as $matches
+    | if ($matches | length) == 0 then "absent"
+      elif any($matches[]; .command == $cmd) then "current"
+      else "stale" end
+  ' "$SETTINGS" 2>/dev/null)
+
+  if [ "$status" = "current" ]; then
     echo "  Hook($event): already registered"
+    return
+  fi
+
+  if [ "$status" = "stale" ]; then
+    # scriptName を含むコマンドだけを $hook_cmd に差し替える（他は素通し・他イベント不変）
+    local healed
+    healed=$(jq --arg ev "$event" --arg sn "$script_name" --arg cmd "$hook_cmd" '
+      .hooks[$ev] |= map(
+        .hooks |= map(
+          if ((.command? // "") | contains($sn)) then .command = $cmd else . end
+        )
+      )
+    ' "$SETTINGS")
+    echo "$healed" > "$SETTINGS"
+    echo "  Hook($event): updated stale path"
     return
   fi
 

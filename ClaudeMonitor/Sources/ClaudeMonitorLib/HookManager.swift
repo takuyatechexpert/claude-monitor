@@ -55,6 +55,8 @@ class HookManager {
     /// Stop / PermissionRequest の 2 hook をべき等に登録する。
     /// - hook スクリプトが存在しないイベントは登録を skip（開発時に lib/ の死にパスを実 settings.json へ登録する事故を防ぐ）
     /// - hook ごとに個別判定（Stop 登録済みでも PermissionRequest 未登録なら追記）
+    /// - scriptName を含む既存エントリのコマンドが期待パスと異なる（v1 の死にパス等の stale）場合は、
+    ///   該当 inner hook のみを期待エントリで置換し自己修復する（無関係な兄弟・他エントリは一切触らない）
     /// - 既存 settings.json の他エントリは保持（additive merge）
     func ensureHooksRegistered() throws {
         let fm = FileManager.default
@@ -81,24 +83,45 @@ class HookManager {
             // hook スクリプトが存在しなければ skip（死にパス登録防止）
             guard fm.fileExists(atPath: scriptURL.path) else { continue }
 
-            // 既に登録済みなら skip（hook ごとの個別判定）
-            if isHookRegistered(event: definition.event, scriptName: definition.scriptName) {
-                continue
-            }
-
+            let expectedCommand = scriptURL.path
             let newHookEntry: [String: Any] = [
                 "type": "command",
-                "command": scriptURL.path,
+                "command": expectedCommand,
                 "timeout": 5
-            ]
-            let eventEntry: [String: Any] = [
-                "hooks": [newHookEntry]
             ]
 
             var eventArray = hooks[definition.event] as? [[String: Any]] ?? []
-            eventArray.append(eventEntry)
-            hooks[definition.event] = eventArray
-            didChange = true
+
+            // scriptName を含む既存 inner hook を探す。
+            // - 期待パスと完全一致 → 何もしない
+            // - stale（不一致）→ 該当 inner hook のみを期待エントリで置換（兄弟 hook は保持）
+            // - 見つからない → 新規エントリを追記
+            var handled = false
+            search: for (entryIdx, entry) in eventArray.enumerated() {
+                guard var innerHooks = entry["hooks"] as? [[String: Any]] else { continue }
+                for (hookIdx, hook) in innerHooks.enumerated() {
+                    guard let command = hook["command"] as? String,
+                          command.contains(definition.scriptName) else { continue }
+                    handled = true
+                    if command == expectedCommand {
+                        break search  // 既に正しく登録済み
+                    }
+                    // stale パス → 該当 inner hook のみ差し替え（自己修復）
+                    innerHooks[hookIdx] = newHookEntry
+                    var updatedEntry = entry
+                    updatedEntry["hooks"] = innerHooks
+                    eventArray[entryIdx] = updatedEntry
+                    hooks[definition.event] = eventArray
+                    didChange = true
+                    break search
+                }
+            }
+
+            if !handled {
+                eventArray.append(["hooks": [newHookEntry]])
+                hooks[definition.event] = eventArray
+                didChange = true
+            }
         }
 
         guard didChange else { return }

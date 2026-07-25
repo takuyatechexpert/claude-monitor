@@ -420,11 +420,49 @@ if [ -f "$INSTALL_SH" ] && grep -q 'claude-permission-hook.sh' "$INSTALL_SH"; th
   }
 }
 EOF
-  CLAUDE_MONITOR_SETTINGS="$ISET" bash "$INSTALL_SH" >/dev/null 2>&1 || true
+  # HOME を一時ディレクトリに隔離し、install.sh の PATH 追記で実 ~/.zshrc を汚さない
+  mkdir -p "${TEST_TMPDIR}/home-a"
+  HOME="${TEST_TMPDIR}/home-a" SHELL="/bin/zsh" CLAUDE_MONITOR_SETTINGS="$ISET" \
+    bash "$INSTALL_SH" >/dev/null 2>&1 || true
   assert_eq "install: PermissionRequest 追記" "yes" \
     "$(grep -q 'claude-permission-hook.sh' "$ISET" && echo yes || echo no)"
   assert_eq "install: 既存の他 hook を保持" "yes" \
     "$(grep -q 'existing-hook.sh' "$ISET" && echo yes || echo no)"
+
+  # --- stale パスの自己修復（v1 死にパスエントリを実パスに更新） ---
+  # scriptName を含むが実パスと不一致な複合コマンドを登録済みの環境を用意。
+  ISET2="${TEST_TMPDIR}/settings-stale.json"
+  cat > "$ISET2" <<'EOF'
+{
+  "hooks": {
+    "Stop": [
+      { "hooks": [ { "type": "command", "command": "test -x /Applications/ClaudeMonitor.app/Contents/Resources/Scripts/claude-stop-hook.sh && /Applications/ClaudeMonitor.app/Contents/Resources/Scripts/claude-stop-hook.sh || true" } ] }
+    ],
+    "PreToolUse": [
+      { "hooks": [ { "type": "command", "command": "/other/existing-hook.sh" } ] }
+    ]
+  }
+}
+EOF
+  mkdir -p "${TEST_TMPDIR}/home-b"
+  HOME="${TEST_TMPDIR}/home-b" SHELL="/bin/zsh" CLAUDE_MONITOR_SETTINGS="$ISET2" \
+    bash "$INSTALL_SH" >/dev/null 2>&1 || true
+
+  REAL_STOP_CMD="$(cd "${SCRIPT_DIR}/.." && pwd)/bin/claude-stop-hook.sh"
+  assert_eq "install stale: Stop コマンドが実パスに更新" "$REAL_STOP_CMD" \
+    "$(jq -r '.hooks.Stop[].hooks[].command | select(contains("claude-stop-hook.sh"))' "$ISET2")"
+  assert_eq "install stale: 複合コマンド(test -x)が除去" "no" \
+    "$(grep -q 'test -x' "$ISET2" && echo yes || echo no)"
+  assert_eq "install stale: PermissionRequest 追記" "yes" \
+    "$(grep -q 'claude-permission-hook.sh' "$ISET2" && echo yes || echo no)"
+  assert_eq "install stale: 他 hook を保持" "yes" \
+    "$(grep -q 'existing-hook.sh' "$ISET2" && echo yes || echo no)"
+
+  # 再実行で冪等（既に実パス = current なので変化しない） ---
+  BEFORE_IDEMPOTENT="$(cat "$ISET2")"
+  HOME="${TEST_TMPDIR}/home-b" SHELL="/bin/zsh" CLAUDE_MONITOR_SETTINGS="$ISET2" \
+    bash "$INSTALL_SH" >/dev/null 2>&1 || true
+  assert_eq "install stale: 再実行で冪等" "$BEFORE_IDEMPOTENT" "$(cat "$ISET2")"
 else
   skip "install.sh が v2 未対応（Wave 2 で有効化）"
 fi
